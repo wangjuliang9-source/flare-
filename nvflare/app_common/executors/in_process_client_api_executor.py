@@ -63,6 +63,7 @@ class InProcessClientAPIExecutor(Executor):
         server_expected_format: str = ExchangeFormat.NUMPY,
         memory_gc_rounds: int = 0,
         cuda_empty_cache: bool = False,
+        task_exchange_config: Optional[dict] = None,
     ):
         super(InProcessClientAPIExecutor, self).__init__()
         self._memory_gc_rounds = memory_gc_rounds
@@ -74,6 +75,7 @@ class InProcessClientAPIExecutor(Executor):
         self._params_exchange_format = params_exchange_format
         self._server_expected_format = server_expected_format
         self._params_transfer_type = params_transfer_type
+        self._task_exchange_config = dict(task_exchange_config) if task_exchange_config else {}
 
         if not task_script_path or not task_script_path.endswith(".py"):
             raise ValueError(f"invalid task_script_path '{task_script_path}'")
@@ -190,18 +192,22 @@ class InProcessClientAPIExecutor(Executor):
     def _prepare_task_meta(self, fl_ctx, task_name):
         job_id = fl_ctx.get_job_id()
         site_name = fl_ctx.get_identity_name()
-        meta = {
-            FLMetaKey.SITE_NAME: site_name,
-            FLMetaKey.JOB_ID: job_id,
-            ConfigKey.TASK_NAME: task_name,
-            ConfigKey.TASK_EXCHANGE: {
+        task_exchange = dict(self._task_exchange_config)
+        task_exchange.update(
+            {
                 ConfigKey.TRAIN_WITH_EVAL: self._train_with_evaluation,
                 ConfigKey.EXCHANGE_FORMAT: self._params_exchange_format,
                 ConfigKey.TRANSFER_TYPE: self._params_transfer_type,
                 ConfigKey.TRAIN_TASK_NAME: self._train_task_name,
                 ConfigKey.EVAL_TASK_NAME: self._evaluate_task_name,
                 ConfigKey.SUBMIT_MODEL_TASK_NAME: self._submit_model_task_name,
-            },
+            }
+        )
+        meta = {
+            FLMetaKey.SITE_NAME: site_name,
+            FLMetaKey.JOB_ID: job_id,
+            ConfigKey.TASK_NAME: task_name,
+            ConfigKey.TASK_EXCHANGE: task_exchange,
         }
         return meta
 
