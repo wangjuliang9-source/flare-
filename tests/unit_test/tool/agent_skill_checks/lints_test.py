@@ -24,9 +24,6 @@ sys.path.insert(0, str(CHECKS_PARENT))
 from checks import lints as lints_module  # noqa: E402
 from checks.lints import (  # noqa: E402
     MAX_SKILL_TEXT_FILE_BYTES,
-    V1_LINT_IDS,
-    _parse_conversion_table,
-    _parse_product_catalog,
     _run_v1_lints_with_records,
     run_v1_lints,
     validate_skills,
@@ -36,22 +33,19 @@ LINT_SKILL_FRONTMATTER = "skill-frontmatter-lint"
 LINT_SKILL_MD_SIZE = "skill-md-size-lint"
 LINT_SKILL_TRIGGER = "skill-trigger-lint"
 LINT_SKILL_TRIGGER_OVERLAP = "skill-trigger-overlap-lint"
-LINT_SKILL_CATALOG_CATEGORY = "skill-catalog-category-lint"
 LINT_SKILL_GLOBAL_NEGATIVE = "skill-global-negative-lint"
 LINT_SKILL_POLICY_COVERAGE = "skill-policy-coverage-lint"
 LINT_SKILL_PROCESS_METRIC = "skill-process-metric-lint"
 LINT_SKILL_COMMAND_DRIFT = "skill-command-drift-lint"
 LINT_SKILL_HELPER_SCRIPT = "skill-helper-script-lint"
 LINT_SKILL_FIXTURE = "skill-fixture-lint"
-LINT_AGENT_DOC_CROSSLINK = "agent-doc-crosslink-lint"
 REQUIRED_FINDING_FIELDS = {"id", "severity", "file", "message", "hint"}
 
 
 def test_run_v1_lints_passes_complete_skill(tmp_path):
     _write_skill(tmp_path / "skills", "nvflare-valid-skill")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-valid-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root)
+    result = run_v1_lints(tmp_path / "skills")
 
     assert result["status"] == "ok"
     assert result["findings"] == []
@@ -62,22 +56,19 @@ def test_run_v1_lints_passes_complete_skill(tmp_path):
         LINT_SKILL_MD_SIZE,
         LINT_SKILL_TRIGGER,
         LINT_SKILL_TRIGGER_OVERLAP,
-        LINT_SKILL_CATALOG_CATEGORY,
         LINT_SKILL_GLOBAL_NEGATIVE,
         LINT_SKILL_POLICY_COVERAGE,
         LINT_SKILL_PROCESS_METRIC,
         LINT_SKILL_COMMAND_DRIFT,
         LINT_SKILL_HELPER_SCRIPT,
         LINT_SKILL_FIXTURE,
-        LINT_AGENT_DOC_CROSSLINK,
     }
 
 
 def test_run_v1_lints_reports_frontmatter_prefix(tmp_path):
     _write_skill(tmp_path / "skills", "example-skill")
-    docs_root = _write_design_docs(tmp_path, ["example-skill"], category="Orient")
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root)
+    result = run_v1_lints(tmp_path / "skills")
 
     assert _has_finding(result, LINT_SKILL_FRONTMATTER, "skill-name-prefix-required")
     _assert_structured_findings(result)
@@ -85,9 +76,8 @@ def test_run_v1_lints_reports_frontmatter_prefix(tmp_path):
 
 def test_run_v1_lints_allows_internal_skill_without_nvflare_prefix(tmp_path):
     _write_skill(tmp_path / "skills", "example-skill", status="internal")
-    docs_root = _write_design_docs(tmp_path, ["example-skill"], category="Orient")
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root, checks=[LINT_SKILL_FRONTMATTER])
+    result = run_v1_lints(tmp_path / "skills", checks=[LINT_SKILL_FRONTMATTER])
 
     assert result["status"] == "ok"
     assert result["findings"] == []
@@ -96,9 +86,8 @@ def test_run_v1_lints_allows_internal_skill_without_nvflare_prefix(tmp_path):
 def test_run_v1_lints_reports_skill_md_size(tmp_path):
     body = "\n".join(f"line {i}" for i in range(205))
     _write_skill(tmp_path / "skills", "nvflare-large-skill", body=body)
-    docs_root = _write_design_docs(tmp_path, ["nvflare-large-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root)
+    result = run_v1_lints(tmp_path / "skills")
 
     assert _has_finding(result, LINT_SKILL_MD_SIZE, "skill-md-too-large")
     _assert_structured_findings(result)
@@ -143,9 +132,8 @@ def test_line_for_field_does_not_read_oversized_skill_md(tmp_path):
 
 def test_run_v1_lints_reports_missing_trigger_evals(tmp_path):
     _write_skill(tmp_path / "skills", "nvflare-trigger-skill", evals={"evals": []})
-    docs_root = _write_design_docs(tmp_path, ["nvflare-trigger-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root)
+    result = run_v1_lints(tmp_path / "skills")
 
     assert _has_finding(result, LINT_SKILL_TRIGGER, "skill-positive-trigger-eval-missing")
     assert _has_finding(result, LINT_SKILL_TRIGGER, "skill-adjacent-negative-eval-missing")
@@ -153,40 +141,60 @@ def test_run_v1_lints_reports_missing_trigger_evals(tmp_path):
     _assert_structured_findings(result)
 
 
-def test_run_v1_lints_reports_missing_catalog_entry(tmp_path):
-    _write_skill(tmp_path / "skills", "nvflare-one-skill")
-    _write_skill(tmp_path / "skills", "nvflare-two-skill")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-one-skill"])
-
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root)
-
-    assert _has_finding(result, LINT_SKILL_CATALOG_CATEGORY, "skill-catalog-entry-missing")
-    _assert_structured_findings(result)
-
-
 def test_run_v1_lints_reports_trigger_overlap_without_negative_boundary(tmp_path):
-    evals_one = _default_evals("nvflare-one-skill", adjacent_negative=False)
-    evals_two = _default_evals("nvflare-two-skill", adjacent_negative=False)
+    evals_one = _default_evals("nvflare-convert-one", adjacent_negative=False)
+    evals_two = _default_evals("nvflare-convert-two", adjacent_negative=False)
     _write_skill(
         tmp_path / "skills",
-        "nvflare-one-skill",
+        "nvflare-convert-one",
         description="Convert PyTorch training code to FLARE.",
         body="Use when converting PyTorch training code.\n",
         evals=evals_one,
     )
     _write_skill(
         tmp_path / "skills",
-        "nvflare-two-skill",
+        "nvflare-convert-two",
         description="Convert PyTorch training code to FLARE.",
         body="Use when converting PyTorch training code.\n",
         evals=evals_two,
     )
-    docs_root = _write_design_docs(tmp_path, ["nvflare-one-skill", "nvflare-two-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root)
+    result = run_v1_lints(tmp_path / "skills")
 
     assert _has_finding(result, LINT_SKILL_TRIGGER_OVERLAP, "skill-trigger-overlap")
     _assert_structured_findings(result)
+
+
+def test_run_v1_lints_reports_non_convert_trigger_overlap_from_name_family(tmp_path):
+    evals_one = _default_evals("nvflare-route-one", adjacent_negative=False)
+    evals_two = _default_evals("nvflare-route-two", adjacent_negative=False)
+    _write_skill(
+        tmp_path / "skills",
+        "nvflare-route-one",
+        description="Route ambiguous FLARE project requests using inspect and readiness evidence.",
+        body="Use when routing ambiguous FLARE project requests with inspect evidence.\n",
+        evals=evals_one,
+    )
+    _write_skill(
+        tmp_path / "skills",
+        "nvflare-route-two",
+        description="Route ambiguous FLARE project requests using inspect and readiness evidence.",
+        body="Use when routing ambiguous FLARE project requests with inspect evidence.\n",
+        evals=evals_two,
+    )
+
+    result = run_v1_lints(tmp_path / "skills", checks=[LINT_SKILL_TRIGGER_OVERLAP])
+
+    assert _has_finding(result, LINT_SKILL_TRIGGER_OVERLAP, "skill-trigger-overlap")
+    _assert_structured_findings(result)
+
+
+@pytest.mark.parametrize("lint_id", ["skill-catalog-category-lint", "agent-doc-crosslink-lint"])
+def test_run_v1_lints_rejects_retired_design_doc_lints(tmp_path, lint_id):
+    _write_skill(tmp_path / "skills", "nvflare-valid-skill")
+
+    with pytest.raises(ValueError, match=lint_id):
+        run_v1_lints(tmp_path / "skills", checks=[lint_id])
 
 
 def test_run_v1_lints_reports_policy_without_behavior_ids(tmp_path):
@@ -194,9 +202,8 @@ def test_run_v1_lints_reports_policy_without_behavior_ids(tmp_path):
     _write_skill(
         tmp_path / "skills", "nvflare-policy-skill", body="The agent must validate before submit.\n", evals=evals
     )
-    docs_root = _write_design_docs(tmp_path, ["nvflare-policy-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root)
+    result = run_v1_lints(tmp_path / "skills")
 
     assert _has_finding(result, LINT_SKILL_POLICY_COVERAGE, "skill-policy-coverage-missing")
     _assert_structured_findings(result)
@@ -204,9 +211,8 @@ def test_run_v1_lints_reports_policy_without_behavior_ids(tmp_path):
 
 def test_run_v1_lints_reports_unknown_nvflare_command(tmp_path):
     _write_skill(tmp_path / "skills", "nvflare-command-skill", body="Run `nvflare unknown --format json`.\n")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-command-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root)
+    result = run_v1_lints(tmp_path / "skills")
 
     assert _has_finding(result, LINT_SKILL_COMMAND_DRIFT, "skill-command-drift")
     finding = _finding(result, LINT_SKILL_COMMAND_DRIFT, "skill-command-drift")
@@ -220,9 +226,8 @@ def test_run_v1_lints_reports_command_drift_before_unsafe_token(tmp_path):
         "nvflare-command-skill",
         body="Run `nvflare agent unknown $HOME/skills`.\n",
     )
-    docs_root = _write_design_docs(tmp_path, ["nvflare-command-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root, checks=[LINT_SKILL_COMMAND_DRIFT])
+    result = run_v1_lints(tmp_path / "skills", checks=[LINT_SKILL_COMMAND_DRIFT])
 
     assert _has_finding(result, LINT_SKILL_COMMAND_DRIFT, "skill-command-drift")
     finding = _finding(result, LINT_SKILL_COMMAND_DRIFT, "skill-command-drift")
@@ -236,9 +241,8 @@ def test_run_v1_lints_parses_quoted_nvflare_command_with_shlex(tmp_path):
         "nvflare-command-skill",
         body='Run `nvflare agent skills install --skill "nvflare-valid-skill" --target /tmp/skills`.\n',
     )
-    docs_root = _write_design_docs(tmp_path, ["nvflare-command-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root, checks=[LINT_SKILL_COMMAND_DRIFT])
+    result = run_v1_lints(tmp_path / "skills", checks=[LINT_SKILL_COMMAND_DRIFT])
 
     assert result["status"] == "ok"
     assert result["findings"] == []
@@ -246,18 +250,17 @@ def test_run_v1_lints_parses_quoted_nvflare_command_with_shlex(tmp_path):
 
 def test_run_v1_lints_skips_trigger_overlap_when_skill_count_exceeds_cap(monkeypatch, tmp_path):
     monkeypatch.setenv("NVFLARE_AGENT_MAX_TRIGGER_OVERLAP_SKILLS", "1")
-    _write_skill(tmp_path / "skills", "nvflare-one-skill")
-    _write_skill(tmp_path / "skills", "nvflare-two-skill")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-one-skill", "nvflare-two-skill"])
+    _write_skill(tmp_path / "skills", "nvflare-convert-one")
+    _write_skill(tmp_path / "skills", "nvflare-convert-two")
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root, checks=[LINT_SKILL_TRIGGER_OVERLAP])
+    result = run_v1_lints(tmp_path / "skills", checks=[LINT_SKILL_TRIGGER_OVERLAP])
 
     assert result["status"] == "ok"
     assert result["findings"] == []
     assert result["skipped_checks"] == [
         {
             "id": LINT_SKILL_TRIGGER_OVERLAP,
-            "reason": "category 'Conversion' has 2 skills; limit is 1",
+            "reason": "group 'nvflare-convert' has 2 skills; limit is 1",
         }
     ]
 
@@ -267,9 +270,8 @@ def test_run_v1_lints_reports_helper_script_without_test(tmp_path):
     scripts_dir = skill_dir / "scripts"
     scripts_dir.mkdir()
     scripts_dir.joinpath("helper.py").write_text("print('{}')\n", encoding="utf-8")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-helper-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root)
+    result = run_v1_lints(tmp_path / "skills")
 
     assert _has_finding(result, LINT_SKILL_HELPER_SCRIPT, "skill-helper-tests-missing")
     _assert_structured_findings(result)
@@ -281,9 +283,8 @@ def test_run_v1_lints_helper_script_ignores_symlink_loop(tmp_path):
     scripts_dir.mkdir()
     scripts_dir.joinpath("helper.py").write_text("print('{}')\n", encoding="utf-8")
     _symlink_dir_or_skip(scripts_dir, scripts_dir / "loop")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-helper-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root, checks=[LINT_SKILL_HELPER_SCRIPT])
+    result = run_v1_lints(tmp_path / "skills", checks=[LINT_SKILL_HELPER_SCRIPT])
 
     assert _has_finding(result, LINT_SKILL_HELPER_SCRIPT, "skill-helper-tests-missing")
     _assert_structured_findings(result)
@@ -300,9 +301,8 @@ def test_run_v1_lints_skips_oversized_helper_script_content_checks(tmp_path):
     tests_dir = skill_dir / "tests"
     tests_dir.mkdir()
     tests_dir.joinpath("helper_test.txt").write_text("helper test placeholder\n", encoding="utf-8")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-helper-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root, checks=[LINT_SKILL_HELPER_SCRIPT])
+    result = run_v1_lints(tmp_path / "skills", checks=[LINT_SKILL_HELPER_SCRIPT])
 
     assert result["status"] == "ok"
     assert result["findings"] == []
@@ -312,9 +312,8 @@ def test_run_v1_lints_reports_missing_fixture_file(tmp_path):
     evals = _default_evals("nvflare-fixture-skill")
     evals["evals"][0]["files"] = ["evals/files/missing.py"]
     _write_skill(tmp_path / "skills", "nvflare-fixture-skill", evals=evals, write_fixture=False)
-    docs_root = _write_design_docs(tmp_path, ["nvflare-fixture-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root)
+    result = run_v1_lints(tmp_path / "skills")
 
     assert _has_finding(result, LINT_SKILL_FIXTURE, "skill-fixture-file-missing")
     _assert_structured_findings(result)
@@ -328,9 +327,8 @@ def test_run_v1_lints_fixture_file_check_ignores_symlink_loop(tmp_path):
     files_dir.mkdir()
     files_dir.joinpath("input.py").write_text("print('hello')\n", encoding="utf-8")
     _symlink_dir_or_skip(files_dir, files_dir / "loop")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-fixture-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root, checks=[LINT_SKILL_FIXTURE])
+    result = run_v1_lints(tmp_path / "skills", checks=[LINT_SKILL_FIXTURE])
 
     assert _has_finding(result, LINT_SKILL_FIXTURE, "skill-fixture-notes-missing")
     _assert_structured_findings(result)
@@ -352,9 +350,8 @@ def test_run_v1_lints_does_not_require_fixtures_for_conceptual_file_mentions(tmp
         "nvflare": {"category": "conversion"},
     }
     _write_skill(tmp_path / "skills", "nvflare-fixture-skill", evals=evals, write_fixture=False)
-    docs_root = _write_design_docs(tmp_path, ["nvflare-fixture-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root, checks=[LINT_SKILL_FIXTURE])
+    result = run_v1_lints(tmp_path / "skills", checks=[LINT_SKILL_FIXTURE])
 
     assert result["status"] == "ok"
     assert result["findings"] == []
@@ -366,9 +363,8 @@ def test_run_v1_lints_reference_text_scan_ignores_symlink_loop(tmp_path):
     references_dir.mkdir()
     references_dir.joinpath("guide.md").write_text("Run `nvflare unknown --format json`.\n", encoding="utf-8")
     _symlink_dir_or_skip(references_dir, references_dir / "loop")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-command-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root, checks=[LINT_SKILL_COMMAND_DRIFT])
+    result = run_v1_lints(tmp_path / "skills", checks=[LINT_SKILL_COMMAND_DRIFT])
 
     assert _has_finding(result, LINT_SKILL_COMMAND_DRIFT, "skill-command-drift")
     _assert_structured_findings(result)
@@ -378,49 +374,18 @@ def test_run_v1_lints_rejects_fixture_paths_that_escape_skill_dir(tmp_path):
     evals = _default_evals("nvflare-fixture-skill")
     evals["evals"][0]["files"] = ["../outside.py"]
     _write_skill(tmp_path / "skills", "nvflare-fixture-skill", evals=evals)
-    docs_root = _write_design_docs(tmp_path, ["nvflare-fixture-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root, checks=[LINT_SKILL_FIXTURE])
+    result = run_v1_lints(tmp_path / "skills", checks=[LINT_SKILL_FIXTURE])
 
     assert _has_finding(result, LINT_SKILL_FIXTURE, "skill-fixture-path-escape")
     _assert_structured_findings(result)
 
 
-def test_run_v1_lints_reports_broken_doc_crosslink(tmp_path):
-    _write_skill(tmp_path / "skills", "nvflare-doc-skill")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-doc-skill"])
-    docs_root.joinpath("agent_integration.md").write_text(
-        docs_root.joinpath("agent_integration.md").read_text(encoding="utf-8")
-        + "\n[missing](missing.md)\n[bad anchor](agent_integration.md#nope)\n",
-        encoding="utf-8",
-    )
-
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root)
-
-    assert _has_finding(result, LINT_AGENT_DOC_CROSSLINK, "agent-doc-link-missing")
-    assert _has_finding(result, LINT_AGENT_DOC_CROSSLINK, "agent-doc-anchor-missing")
-    _assert_structured_findings(result)
-
-
-def test_run_v1_lints_checks_current_skills_architecture_doc(tmp_path):
-    _write_skill(tmp_path / "skills", "nvflare-doc-skill")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-doc-skill"])
-    docs_root.joinpath("skills_architecture.md").write_text(
-        "# Skills Architecture\n\n[missing](missing.md)\n",
-        encoding="utf-8",
-    )
-
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root, checks=[LINT_AGENT_DOC_CROSSLINK])
-
-    assert _has_finding(result, LINT_AGENT_DOC_CROSSLINK, "agent-doc-link-missing")
-
-
 def test_run_v1_lints_supports_check_selection(tmp_path):
     _write_skill(tmp_path / "skills", "nvflare-valid-skill")
     _write_skill(tmp_path / "skills", "nvflare-other-skill", evals={"evals": []})
-    docs_root = _write_design_docs(tmp_path, ["nvflare-valid-skill", "nvflare-other-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root, checks=[LINT_SKILL_FRONTMATTER])
+    result = run_v1_lints(tmp_path / "skills", checks=[LINT_SKILL_FRONTMATTER])
 
     assert result["status"] == "ok"
     assert result["checks"] == [LINT_SKILL_FRONTMATTER]
@@ -432,60 +397,19 @@ def test_run_v1_lints_skips_shared_reference_dirs(tmp_path):
     shared_dir = tmp_path / "skills" / "_shared"
     shared_dir.mkdir()
     shared_dir.joinpath("reference.md").write_text("shared guidance\n", encoding="utf-8")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-valid-skill"])
 
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root)
+    result = run_v1_lints(tmp_path / "skills")
 
     assert result["status"] == "ok"
     assert result["summary"]["skill_count"] == 1
     assert result["findings"] == []
 
 
-def test_run_v1_lints_records_doc_dependent_overlap_skip(tmp_path):
-    _write_skill(tmp_path / "skills", "nvflare-valid-skill")
-
-    result = run_v1_lints(
-        tmp_path / "skills",
-        docs_root=tmp_path / "missing-docs",
-        checks=[LINT_SKILL_TRIGGER_OVERLAP],
-    )
-
-    assert result["status"] == "ok"
-    assert result["skipped_checks"] == [{"id": LINT_SKILL_TRIGGER_OVERLAP, "reason": "docs root is not available"}]
-
-
-def test_run_v1_lints_doc_crosslinks_skip_oversized_doc(tmp_path):
-    _write_skill(tmp_path / "skills", "nvflare-valid-skill")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-valid-skill"])
-    doc_path = docs_root / "agent_implementation_plan.md"
-    doc_path.write_text("[Broken](missing.md)\n", encoding="utf-8")
-    with doc_path.open("ab") as stream:
-        stream.truncate(MAX_SKILL_TEXT_FILE_BYTES + 1)
-
-    result = run_v1_lints(tmp_path / "skills", docs_root=docs_root, checks=[LINT_AGENT_DOC_CROSSLINK])
-
-    assert result["status"] == "ok"
-    assert result["findings"] == []
-
-
-def test_catalog_parsers_skip_oversized_docs(tmp_path):
-    docs_root = _write_design_docs(tmp_path, ["nvflare-valid-skill"])
-    product_doc = docs_root / "agent_integration.md"
-    conversion_doc = docs_root / "agent_skill_authoring.md"
-    for doc_path in (product_doc, conversion_doc):
-        with doc_path.open("ab") as stream:
-            stream.truncate(MAX_SKILL_TEXT_FILE_BYTES + 1)
-
-    assert _parse_product_catalog(product_doc) == {}
-    assert _parse_conversion_table(conversion_doc) == {}
-
-
 def test_validate_skills_filters_summary_to_requested_skill(tmp_path):
     _write_skill(tmp_path / "skills", "nvflare-valid-skill")
     _write_skill(tmp_path / "skills", "nvflare-other-skill", evals={"evals": []})
-    docs_root = _write_design_docs(tmp_path, ["nvflare-valid-skill", "nvflare-other-skill"])
 
-    result = validate_skills(tmp_path / "skills", skill_name="nvflare-valid-skill", docs_root=docs_root)
+    result = validate_skills(tmp_path / "skills", skill_name="nvflare-valid-skill")
 
     assert result["status"] == "ok"
     assert result["requested_skill"] == "nvflare-valid-skill"
@@ -493,24 +417,8 @@ def test_validate_skills_filters_summary_to_requested_skill(tmp_path):
     assert result["findings"] == []
 
 
-def test_validate_skills_excludes_unattributed_doc_findings_for_requested_skill(tmp_path):
-    _write_skill(tmp_path / "skills", "nvflare-valid-skill")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-valid-skill"])
-    docs_root.joinpath("agent_implementation_plan.md").write_text(
-        "# Agent Implementation Plan\n\n[Missing](missing.md)\n",
-        encoding="utf-8",
-    )
-
-    all_result = run_v1_lints(tmp_path / "skills", docs_root=docs_root)
-    requested_result = validate_skills(tmp_path / "skills", skill_name="nvflare-valid-skill", docs_root=docs_root)
-
-    assert _has_finding(all_result, LINT_AGENT_DOC_CROSSLINK, "agent-doc-link-missing")
-    assert requested_result["status"] == "ok"
-    assert requested_result["findings"] == []
-
-
 def test_validate_skills_keeps_global_findings_for_requested_skill(tmp_path):
-    result = validate_skills(tmp_path / "missing-skills", skill_name="nvflare-valid-skill", docs_root=tmp_path / "docs")
+    result = validate_skills(tmp_path / "missing-skills", skill_name="nvflare-valid-skill")
 
     assert result["status"] == "failed"
     assert result["summary"]["error_count"] == 1
@@ -521,15 +429,13 @@ def test_validate_skills_keeps_global_findings_for_requested_skill(tmp_path):
 
 def test_validate_skills_uses_requested_size_limit_without_mutating_default(tmp_path):
     _write_skill(tmp_path / "skills", "nvflare-valid-skill")
-    docs_root = _write_design_docs(tmp_path, ["nvflare-valid-skill"])
 
     limited = validate_skills(
         tmp_path / "skills",
         skill_name="nvflare-valid-skill",
-        docs_root=docs_root,
         max_skill_md_lines=2,
     )
-    default = run_v1_lints(tmp_path / "skills", docs_root=docs_root, checks=[LINT_SKILL_MD_SIZE])
+    default = run_v1_lints(tmp_path / "skills", checks=[LINT_SKILL_MD_SIZE])
 
     assert _has_finding(limited, LINT_SKILL_MD_SIZE, "skill-md-too-large")
     assert default["status"] == "ok"
@@ -577,52 +483,6 @@ def _write_skill(
         encoding="utf-8",
     )
     return skill_dir
-
-
-def _write_design_docs(tmp_path, skills, *, category="Conversion", tier="bundle"):
-    docs_root = tmp_path / "docs"
-    docs_root.mkdir(exist_ok=True)
-    catalog_rows = "\n".join(f"| {category} | `{skill}` | {tier} | Test skill. |" for skill in skills)
-    conversion_rows = "\n".join(f"| PyTorch | `{skill}` | Test scope. | Test fixture. | {tier} |" for skill in skills)
-    lint_rows = "\n".join(f"| `{lint_id}` | Test lint definition. |" for lint_id in V1_LINT_IDS)
-
-    docs_root.joinpath("agent_integration.md").write_text(
-        "# Agent Integration\n\n"
-        "## Product Skill Catalog\n\n"
-        "| Category | Skill | Tier | Purpose |\n"
-        "| --- | --- | --- | --- |\n"
-        f"{catalog_rows}\n",
-        encoding="utf-8",
-    )
-    docs_root.joinpath("agent_skill_authoring.md").write_text(
-        "# Agent Skill Authoring\n\n"
-        "## Conversion Skill Families\n\n"
-        "| Code Family | Skill | Scope | Current Repo Evidence | Tier |\n"
-        "| --- | --- | --- | --- | --- |\n"
-        f"{conversion_rows}\n",
-        encoding="utf-8",
-    )
-    docs_root.joinpath("agent_skill_evaluation.md").write_text(
-        "# Agent Skill Evaluation\n\n"
-        "## V1 Engineering Lints\n\n"
-        "| Check | Definition |\n"
-        "| --- | --- |\n"
-        f"{lint_rows}\n",
-        encoding="utf-8",
-    )
-    docs_root.joinpath("agent_implementation_plan.md").write_text(
-        "# Agent Implementation Plan\n\n" "[V1 Engineering Lints](agent_skill_evaluation.md#v1-engineering-lints)\n",
-        encoding="utf-8",
-    )
-    docs_root.joinpath("agent_skills_deferred_roadmap.md").write_text(
-        "# Agent Skills Deferred Roadmap\n",
-        encoding="utf-8",
-    )
-    docs_root.joinpath("skills_architecture.md").write_text(
-        "# Skills Architecture\n\n" "[V1 Engineering Lints](agent_skill_evaluation.md#v1-engineering-lints)\n",
-        encoding="utf-8",
-    )
-    return docs_root
 
 
 def _symlink_dir_or_skip(target, link):

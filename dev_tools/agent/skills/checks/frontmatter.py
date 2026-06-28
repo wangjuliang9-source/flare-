@@ -25,6 +25,7 @@ import yaml
 SKILL_FILE_NAME = "SKILL.md"
 YAML_ANCHOR_OR_ALIAS_RE = re.compile(r"(^|[:\s\[{,])([&*])[A-Za-z0-9_-]+(?=\s|$|[,}\]])")
 REQUIRED_FRONTMATTER_FIELDS = ("name", "description", "min_flare_version", "blast_radius")
+UNSUPPORTED_FRONTMATTER_FIELDS = ("category",)
 VALID_BLAST_RADIUS = frozenset(
     {
         "read_only",
@@ -116,6 +117,7 @@ def validate_skill_dir(skill_dir: Path | str) -> SkillValidationResult:
         return SkillValidationResult(str(path), metadata, tuple(issues))
 
     _validate_required_fields(metadata, skill_file, issues)
+    _validate_unsupported_fields(metadata, skill_file, issues)
     _validate_name_matches_directory(metadata.get("name"), path, skill_file, issues)
     _validate_blast_radius(metadata.get("blast_radius"), skill_file, issues)
 
@@ -162,6 +164,20 @@ def _validate_required_fields(
                 _issue(
                     "skill-frontmatter-field-type",
                     f"frontmatter field '{field}' must be a non-empty string; " f"got {type(value).__name__}={value!r}",
+                    skill_file,
+                )
+            )
+
+
+def _validate_unsupported_fields(
+    metadata: Mapping[str, Any], skill_file: Path, issues: list[SkillValidationIssue]
+) -> None:
+    for field in UNSUPPORTED_FRONTMATTER_FIELDS:
+        if field in metadata:
+            issues.append(
+                _issue(
+                    "skill-frontmatter-field-unsupported",
+                    f"frontmatter field '{field}' is not supported in SKILL.md",
                     skill_file,
                 )
             )

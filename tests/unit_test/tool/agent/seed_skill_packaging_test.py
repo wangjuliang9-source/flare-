@@ -23,12 +23,14 @@ from pathlib import Path
 
 import pytest
 
+from nvflare.tool.agent.inspector import inspect_path
 from nvflare.tool.agent.skill_manager import SkillSource, install_skills, list_skills
 from nvflare.tool.agent.skill_manifest import build_skill_manifest, copy_released_skills_to_bundle
 
 SEED_SKILLS = {
     "nvflare-orient",
     "nvflare-convert-pytorch",
+    "nvflare-convert-lightning",
     "nvflare-diagnose-job",
 }
 
@@ -43,6 +45,29 @@ def test_seed_skill_manifest_includes_public_skills_and_skips_shared_references(
     assert SEED_SKILLS.issubset(names)
     assert "_shared" not in names
     assert all(skill["relative_path"] != "_shared" for skill in manifest["skills"])
+
+
+def test_inspector_recommendations_are_available_in_seed_manifest(tmp_path):
+    skills_root = _repo_root() / "skills"
+    manifest = build_skill_manifest(skills_root, source_type="editable", nvflare_version="2.8.0")
+    available_names = {skill["name"] for skill in manifest["skills"]}
+
+    cases = {
+        "pytorch": ("import torch\n", ["nvflare-convert-pytorch"]),
+        "lightning": (
+            "import pytorch_lightning as pl\n\nclass Net(pl.LightningModule):\n    pass\n",
+            ["nvflare-convert-lightning"],
+        ),
+    }
+    for name, (source, expected_skills) in cases.items():
+        script = tmp_path / f"{name}.py"
+        script.write_text(source, encoding="utf-8")
+
+        data = inspect_path(script)
+
+        recommended_skills = data["skill_selection"]["recommended_skills"]
+        assert recommended_skills == expected_skills
+        assert set(recommended_skills) <= available_names
 
 
 def test_convert_pytorch_eval_requires_declared_primary_metric_alignment():
@@ -70,9 +95,9 @@ def test_seed_bundle_copy_includes_analysis_fixtures_by_default(tmp_path):
     assert SEED_SKILLS.issubset(names)
     assert (bundle_root / "_shared" / "nvflare-job-lifecycle.md").is_file()
     _assert_convert_pytorch_payload(bundle_root / "nvflare-convert-pytorch")
+    _assert_convert_lightning_payload(bundle_root / "nvflare-convert-lightning")
     _assert_diagnose_runtime_payload(bundle_root / "nvflare-diagnose-job")
     _assert_analysis_payload_present(bundle_root / "nvflare-diagnose-job")
-    assert bundle_root.joinpath("nvflare-convert-pytorch", "BENCHMARK.md").is_file()
     assert bundle_root.joinpath("nvflare-convert-pytorch", "evals", "evals.json").is_file()
 
 
@@ -92,6 +117,8 @@ def test_seed_skills_install_into_codex_and_claude_temp_targets(tmp_path):
     assert claude_target.joinpath("_shared", "nvflare-job-lifecycle.md").is_file()
     _assert_convert_pytorch_payload(codex_target / "nvflare-convert-pytorch")
     _assert_convert_pytorch_payload(claude_target / "nvflare-convert-pytorch")
+    _assert_convert_lightning_payload(codex_target / "nvflare-convert-lightning")
+    _assert_convert_lightning_payload(claude_target / "nvflare-convert-lightning")
     _assert_diagnose_runtime_payload(codex_target / "nvflare-diagnose-job")
     _assert_diagnose_runtime_payload(claude_target / "nvflare-diagnose-job")
     _assert_analysis_payload_present(codex_target / "nvflare-diagnose-job")
@@ -125,6 +152,7 @@ def test_released_seed_skills_install_without_analysis_fixtures(tmp_path):
     _assert_diagnose_runtime_payload(target / "nvflare-diagnose-job")
     _assert_analysis_payload_filtered(target / "nvflare-diagnose-job")
     _assert_analysis_payload_filtered(target / "nvflare-convert-pytorch")
+    _assert_analysis_payload_filtered(target / "nvflare-convert-lightning")
     _assert_runtime_markdown_references_resolve(target)
 
 
@@ -199,6 +227,7 @@ def test_setup_build_py_release_filters_analysis_fixtures(tmp_path):
     _assert_diagnose_runtime_payload(bundle_root / "nvflare-diagnose-job")
     _assert_analysis_payload_filtered(bundle_root / "nvflare-diagnose-job")
     _assert_analysis_payload_filtered(bundle_root / "nvflare-convert-pytorch")
+    _assert_analysis_payload_filtered(bundle_root / "nvflare-convert-lightning")
     _assert_runtime_markdown_references_resolve(bundle_root)
 
     target = tmp_path / "target"
@@ -278,7 +307,31 @@ def _assert_convert_pytorch_payload(skill_dir: Path) -> None:
         ]
     )
     assert "nvflare-job-lifecycle.md" in packaged_text
-    assert "Must not require `rg` to be installed" in packaged_text
+
+    shared_lifecycle = skill_dir.parent / "_shared" / "nvflare-job-lifecycle.md"
+    assert shared_lifecycle.is_file()
+    assert "Do not require `rg` to be installed" in shared_lifecycle.read_text(encoding="utf-8")
+
+
+def _assert_convert_lightning_payload(skill_dir: Path) -> None:
+    assert skill_dir.joinpath("SKILL.md").is_file()
+    assert skill_dir.joinpath("references", "lightning-detection.md").is_file()
+    assert skill_dir.joinpath("references", "lightning-conversion.md").is_file()
+    assert skill_dir.joinpath("references", "lightning-validation.md").is_file()
+    assert skill_dir.joinpath("references", "lightning-ddp-and-tracking.md").is_file()
+
+    packaged_text = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in [
+            skill_dir / "SKILL.md",
+            skill_dir / "references" / "lightning-conversion.md",
+        ]
+    )
+    assert "flare.patch(trainer)" in packaged_text
+    assert "nvflare-job-lifecycle.md" in packaged_text
+
+    shared_lifecycle = skill_dir.parent / "_shared" / "nvflare-job-lifecycle.md"
+    assert shared_lifecycle.is_file()
 
 
 def _assert_diagnose_runtime_payload(skill_dir: Path) -> None:
@@ -295,7 +348,6 @@ def _assert_analysis_payload_present(skill_dir: Path) -> None:
 
 
 def _assert_analysis_payload_filtered(skill_dir: Path) -> None:
-    assert not skill_dir.joinpath("BENCHMARK.md").exists()
     assert not skill_dir.joinpath("evals").exists()
 
 
@@ -303,7 +355,7 @@ def _assert_runtime_markdown_references_resolve(root: Path) -> None:
     missing = []
     for markdown_path in sorted(root.rglob("*.md")):
         rel_parts = markdown_path.relative_to(root).parts
-        if "evals" in rel_parts or markdown_path.name == "BENCHMARK.md":
+        if "evals" in rel_parts:
             continue
         text = markdown_path.read_text(encoding="utf-8")
         for ref in sorted(set(re.findall(r"`([^`]+\.md)`", text))):

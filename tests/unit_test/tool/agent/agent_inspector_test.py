@@ -17,7 +17,16 @@ import os
 
 import pytest
 
-from nvflare.tool.agent.inspector import inspect_path
+from nvflare.tool.agent.inspector import (
+    InspectState,
+    _active_lightning_evidence_tied_to_entry_context,
+    _entry_point_imports_file,
+    _evidence_score,
+    _module_names_for_file,
+    _resolve_import_from_module,
+    _should_promote_lightning_over_pytorch,
+    inspect_path,
+)
 
 
 def test_inspect_static_only_does_not_execute_user_module(tmp_path):
@@ -40,6 +49,794 @@ def test_inspect_static_only_does_not_execute_user_module(tmp_path):
     assert data["conversion_state"] == "not_converted"
     assert data["frameworks"][0]["name"] == "pytorch"
     assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-pytorch"]
+
+
+def test_inspect_detects_pytorch_lightning_and_recommends_lightning_skill(tmp_path):
+    script = tmp_path / "train_lightning.py"
+    script.write_text(
+        "import torch\n" "import pytorch_lightning as pl\n" "\n" "class Net(pl.LightningModule):\n" "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert data["frameworks"][0]["name"] == "pytorch_lightning"
+    assert data["conversion_state"] == "not_converted"
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+    assert data["recommended_next_commands"] == [
+        "nvflare agent doctor --format json",
+        "Use the nvflare-convert-lightning skill before editing.",
+    ]
+    assert any(item["kind"] == "lightning_class" for item in data["frameworks"][0]["evidence"])
+
+
+def test_inspect_detects_lightning_pytorch_trainer_import(tmp_path):
+    script = tmp_path / "train_lightning.py"
+    script.write_text(
+        "from lightning.pytorch import LightningDataModule, Trainer\n"
+        "\n"
+        "class Data(LightningDataModule):\n"
+        "    pass\n"
+        "\n"
+        "trainer = Trainer(max_epochs=1)\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert data["frameworks"][0]["name"] == "pytorch_lightning"
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+    evidence_kinds = {item["kind"] for item in data["frameworks"][0]["evidence"]}
+    assert {"import", "lightning_class", "lightning_trainer"} <= evidence_kinds
+
+
+def test_inspect_detects_top_level_lightning_alias_and_from_import(tmp_path):
+    script = tmp_path / "train_lightning.py"
+    script.write_text(
+        "import lightning as L\n"
+        "from lightning import LightningModule, Trainer\n"
+        "\n"
+        "class AliasNet(L.LightningModule):\n"
+        "    pass\n"
+        "\n"
+        "class ImportedNet(LightningModule):\n"
+        "    pass\n"
+        "\n"
+        "alias_trainer = L.Trainer(max_epochs=1)\n"
+        "imported_trainer = Trainer(max_epochs=1)\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert data["frameworks"][0]["name"] == "pytorch_lightning"
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+    evidence = data["frameworks"][0]["evidence"]
+    assert any(item["kind"] == "lightning_class" and item["value"] == "L.LightningModule" for item in evidence)
+    assert any(item["kind"] == "lightning_class" and item["value"] == "LightningModule" for item in evidence)
+    assert any(item["kind"] == "lightning_trainer" and item["value"] == "L.Trainer" for item in evidence)
+    assert any(item["kind"] == "lightning_trainer" and item["value"] == "Trainer" for item in evidence)
+
+
+def test_inspect_classifies_lightning_patched_trainer_as_client_api_converted(tmp_path):
+    script = tmp_path / "client.py"
+    script.write_text(
+        "import lightning as L\n"
+        "import nvflare.client.lightning as flare\n"
+        "\n"
+        "trainer = L.Trainer(max_epochs=1)\n"
+        "flare.patch(trainer)\n"
+        "trainer.fit(model, datamodule=data)\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert data["frameworks"][0]["name"] == "pytorch_lightning"
+    assert data["flare_integration"]["calls"] == ["flare.patch"]
+    assert data["conversion_state"] == "client_api_converted"
+
+
+def test_inspect_classifies_imported_lightning_patch_as_client_api_converted(tmp_path):
+    script = tmp_path / "client.py"
+    script.write_text(
+        "import lightning as L\n"
+        "from nvflare.client.lightning import patch\n"
+        "\n"
+        "trainer = L.Trainer(max_epochs=1)\n"
+        "patch(trainer)\n"
+        "trainer.fit(model, datamodule=data)\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert data["frameworks"][0]["name"] == "pytorch_lightning"
+    assert data["flare_integration"]["calls"] == ["patch"]
+    assert data["conversion_state"] == "client_api_converted"
+
+
+def test_inspect_classifies_aliased_lightning_patch_import_as_client_api_converted(tmp_path):
+    script = tmp_path / "client.py"
+    script.write_text(
+        "import lightning as L\n"
+        "from nvflare.client.lightning import patch as flare_patch\n"
+        "\n"
+        "trainer = L.Trainer(max_epochs=1)\n"
+        "flare_patch(trainer)\n"
+        "trainer.fit(model, datamodule=data)\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert data["frameworks"][0]["name"] == "pytorch_lightning"
+    assert data["flare_integration"]["calls"] == ["flare_patch"]
+    assert data["conversion_state"] == "client_api_converted"
+
+
+def test_inspect_classifies_aliased_lightning_patch_module_as_client_api_converted(tmp_path):
+    script = tmp_path / "client.py"
+    script.write_text(
+        "import lightning as L\n"
+        "import nvflare.client.lightning as nfl\n"
+        "\n"
+        "trainer = L.Trainer(max_epochs=1)\n"
+        "nfl.patch(trainer)\n"
+        "trainer.fit(model, datamodule=data)\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert data["frameworks"][0]["name"] == "pytorch_lightning"
+    assert "nfl.patch" in data["flare_integration"]["calls"]
+    assert data["conversion_state"] == "client_api_converted"
+
+
+def test_inspect_classifies_fully_qualified_lightning_patch_as_client_api_converted(tmp_path):
+    script = tmp_path / "client.py"
+    script.write_text(
+        "import lightning as L\n"
+        "import nvflare.client.lightning\n"
+        "\n"
+        "trainer = L.Trainer(max_epochs=1)\n"
+        "nvflare.client.lightning.patch(trainer)\n"
+        "trainer.fit(model, datamodule=data)\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert data["frameworks"][0]["name"] == "pytorch_lightning"
+    assert "nvflare.client.lightning.patch" in data["flare_integration"]["calls"]
+    assert data["conversion_state"] == "client_api_converted"
+
+
+def test_inspect_classifies_fully_qualified_lightning_patch_for_wrapper_trainer_as_converted(tmp_path):
+    script = tmp_path / "client.py"
+    script.write_text(
+        "from nemo import lightning as nl\n"
+        "import nvflare.client.lightning\n"
+        "\n"
+        "trainer = nl.Trainer(max_steps=10)\n"
+        "nvflare.client.lightning.patch(trainer)\n"
+        "trainer.fit(model)\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert "nvflare.client.lightning.patch" in data["flare_integration"]["calls"]
+    assert data["conversion_state"] == "client_api_converted"
+
+
+def test_inspect_classifies_from_import_lightning_module_alias_as_client_api_converted(tmp_path):
+    script = tmp_path / "client.py"
+    script.write_text(
+        "import lightning as L\n"
+        "from nvflare.client import lightning as flare\n"
+        "\n"
+        "trainer = L.Trainer(max_epochs=1)\n"
+        "flare.patch(trainer)\n"
+        "trainer.fit(model, datamodule=data)\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert data["frameworks"][0]["name"] == "pytorch_lightning"
+    assert "flare.patch" in data["flare_integration"]["calls"]
+    assert data["conversion_state"] == "client_api_converted"
+
+
+def test_inspect_classifies_from_import_lightning_module_as_client_api_converted(tmp_path):
+    script = tmp_path / "client.py"
+    script.write_text(
+        "import lightning as L\n"
+        "from nvflare.client import lightning\n"
+        "\n"
+        "trainer = L.Trainer(max_epochs=1)\n"
+        "lightning.patch(trainer)\n"
+        "trainer.fit(model, datamodule=data)\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert data["frameworks"][0]["name"] == "pytorch_lightning"
+    assert "lightning.patch" in data["flare_integration"]["calls"]
+    assert data["conversion_state"] == "client_api_converted"
+
+
+def test_inspect_classifies_wrapper_trainer_lightning_patch_as_client_api_converted(tmp_path):
+    # nemo.lightning-style wrapper: the trainer is built via ``nl.Trainer`` which
+    # is not a recognized Lightning constructor, but ``flare.patch(trainer)`` is
+    # still the definitive conversion signal.
+    script = tmp_path / "client.py"
+    script.write_text(
+        "from nemo import lightning as nl\n"
+        "import nvflare.client.lightning as flare\n"
+        "\n"
+        "trainer = nl.Trainer(max_steps=10)\n"
+        "flare.patch(trainer, restore_state=False)\n"
+        "trainer.fit(model)\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert data["conversion_state"] == "client_api_converted"
+
+
+def test_inspect_does_not_route_unconverted_nemo_wrapper_as_lightning(tmp_path):
+    script = tmp_path / "train.py"
+    script.write_text(
+        "from nemo import lightning as nl\n" "\n" "trainer = nl.Trainer(max_steps=10)\n" "trainer.fit(model)\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert data["frameworks"] == []
+    assert data["conversion_state"] == "unknown"
+    assert data["skill_selection"]["recommended_skills"] == []
+
+
+def test_inspect_keeps_plain_pytorch_routing_separate_from_lightning(tmp_path):
+    script = tmp_path / "train.py"
+    script.write_text(
+        "import torch\n"
+        "from torch.utils.data import DataLoader\n"
+        "\n"
+        "class Net(torch.nn.Module):\n"
+        "    pass\n"
+        "\n"
+        "loader = DataLoader([])\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert [framework["name"] for framework in data["frameworks"]] == ["pytorch"]
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-pytorch"]
+
+
+def test_inspect_mixed_pytorch_workspace_with_incidental_lightning_keeps_pytorch(tmp_path):
+    # A plain PyTorch entry point plus incidental Lightning imports should
+    # surface the mixed workspace without hiding the PyTorch training script,
+    # even when the helper has more raw Lightning import evidence.
+    (tmp_path / "train.py").write_text(
+        "import torch\n" "\n" "class Net(torch.nn.Module):\n" "    pass\n" "\n" "def main():\n" "    model = Net()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "optional_utils.py").write_text(
+        "import pytorch_lightning\n"
+        "import lightning.pytorch\n"
+        "from pytorch_lightning.callbacks import ModelCheckpoint\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    framework_by_name = {framework["name"]: framework for framework in data["frameworks"]}
+    assert framework_names[0] == "pytorch"
+    assert "pytorch_lightning" in framework_names
+    assert framework_by_name["pytorch_lightning"]["confidence"] > framework_by_name["pytorch"]["confidence"]
+    assert len(framework_by_name["pytorch_lightning"]["evidence"]) > len(framework_by_name["pytorch"]["evidence"])
+    assert data["target_type"] == "mixed_workspace"
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-pytorch"]
+
+
+def test_inspect_incidental_lightning_does_not_demote_ranked_pytorch(tmp_path):
+    # When PyTorch already ranks ahead of Lightning, preserving that order keeps
+    # unrelated frameworks from becoming the display primary.
+    (tmp_path / "train.py").write_text(
+        "import torch\n"
+        "import torchvision\n"
+        "import torchaudio\n"
+        "\n"
+        "class Net(torch.nn.Module):\n"
+        "    pass\n"
+        "\n"
+        "def train():\n"
+        "    return Net()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "boost_helper.py").write_text(
+        "import xgboost\n" "import xgboost as xgb\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "optional_lightning.py").write_text(
+        "import pytorch_lightning\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[:3] == ["pytorch", "xgboost", "pytorch_lightning"]
+    assert data["target_type"] == "mixed_workspace"
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-pytorch"]
+
+
+def test_inspect_active_lightning_helper_can_outweigh_pytorch_entry_point(tmp_path):
+    # Active PyTorch use in train.py should not veto a split-file Lightning
+    # workspace when the helper has stronger active Lightning evidence.
+    (tmp_path / "train.py").write_text(
+        "import torch\n" "\n" "class Net(torch.nn.Module):\n" "    pass\n" "\n" "def train():\n" "    return Net()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "lit_helper.py").write_text(
+        "import pytorch_lightning as pl\n"
+        "\n"
+        "class Helper(pl.LightningModule):\n"
+        "    pass\n"
+        "\n"
+        "trainer = pl.Trainer(max_epochs=1)\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch_lightning"
+    assert "pytorch_lightning" in framework_names
+    assert "pytorch" in framework_names
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+
+
+def test_inspect_sparse_pytorch_entry_with_lightning_helper_class_keeps_pytorch(tmp_path):
+    (tmp_path / "train.py").write_text(
+        "import torch\n" "\n" "class Net(torch.nn.Module):\n" "    pass\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "lit_helper.py").write_text(
+        "import pytorch_lightning as pl\n" "\n" "class Helper(pl.LightningModule):\n" "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch"
+    assert "pytorch_lightning" in framework_names
+    assert data["target_type"] == "mixed_workspace"
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-pytorch"]
+
+
+def test_inspect_split_file_lightning_model_imported_by_entry_point_recommends_lightning(tmp_path):
+    (tmp_path / "train.py").write_text(
+        "import torch\n" "from model import LitModel\n" "\n" "def main():\n" "    return LitModel()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "model.py").write_text(
+        "import pytorch_lightning as pl\n" "\n" "class LitModel(pl.LightningModule):\n" "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch_lightning"
+    assert "pytorch" in framework_names
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+
+
+def test_inspect_top_level_model_import_does_not_reach_nested_model_file(tmp_path):
+    helpers = tmp_path / "helpers"
+    helpers.mkdir()
+    (tmp_path / "train.py").write_text(
+        "import torch\n" "import model\n" "\n" "def train():\n" "    return model.Net()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "model.py").write_text(
+        "import torch\n" "\n" "class Net(torch.nn.Module):\n" "    pass\n",
+        encoding="utf-8",
+    )
+    (helpers / "model.py").write_text(
+        "import pytorch_lightning as pl\n" "\n" "class Helper(pl.LightningModule):\n" "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch"
+    assert "pytorch_lightning" in framework_names
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-pytorch"]
+
+
+def test_inspect_same_directory_model_import_can_reach_lightning_helper(tmp_path):
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "train.py").write_text(
+        "import torch\n" "from model import LitModel\n" "\n" "def main():\n" "    return LitModel()\n",
+        encoding="utf-8",
+    )
+    (package / "model.py").write_text(
+        "import pytorch_lightning as pl\n" "\n" "class LitModel(pl.LightningModule):\n" "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch_lightning"
+    assert "pytorch" in framework_names
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+
+
+def test_inspect_split_file_lightning_trainer_helper_beats_pytorch_entry_point(tmp_path):
+    (tmp_path / "train.py").write_text(
+        "import torch\n"
+        "from torch.utils.data import DataLoader\n"
+        "from lightning_helper import build_trainer\n"
+        "\n"
+        "def main():\n"
+        "    loader = DataLoader([])\n"
+        "    return build_trainer(loader)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "lightning_helper.py").write_text(
+        "import pytorch_lightning as pl\n"
+        "\n"
+        "class LitModel(pl.LightningModule):\n"
+        "    pass\n"
+        "\n"
+        "def build_trainer(_loader):\n"
+        "    trainer = pl.Trainer(max_epochs=1)\n"
+        "    return trainer, LitModel()\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch_lightning"
+    assert "pytorch" in framework_names
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+
+
+def test_inspect_package_lightning_model_imported_by_entry_point_recommends_lightning(tmp_path):
+    package = tmp_path / "models"
+    package.mkdir()
+    (tmp_path / "train.py").write_text(
+        "import torch\n" "from models import LitModel\n" "\n" "def main():\n" "    return LitModel()\n",
+        encoding="utf-8",
+    )
+    (package / "__init__.py").write_text(
+        "import pytorch_lightning as pl\n" "\n" "class LitModel(pl.LightningModule):\n" "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch_lightning"
+    assert "pytorch" in framework_names
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+
+
+def test_inspect_package_reexported_lightning_model_with_torch_entry_import_recommends_lightning(tmp_path):
+    package = tmp_path / "models"
+    package.mkdir()
+    (tmp_path / "train.py").write_text(
+        "import torch\n" "from models import LitModel\n" "\n" "def main():\n" "    return LitModel()\n",
+        encoding="utf-8",
+    )
+    (package / "__init__.py").write_text("from .model import LitModel\n", encoding="utf-8")
+    (package / "model.py").write_text(
+        "import pytorch_lightning as pl\n" "\n" "class LitModel(pl.LightningModule):\n" "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch_lightning"
+    assert "pytorch" in framework_names
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+
+
+def test_inspect_package_reexported_lightning_model_with_active_pytorch_entry_recommends_lightning(tmp_path):
+    package = tmp_path / "models"
+    package.mkdir()
+    (tmp_path / "train.py").write_text(
+        "import torch\n"
+        "from torch.utils.data import DataLoader\n"
+        "from models import LitModel\n"
+        "\n"
+        "def main():\n"
+        "    loader = DataLoader([])\n"
+        "    return LitModel(), loader\n",
+        encoding="utf-8",
+    )
+    (package / "__init__.py").write_text("from .model import LitModel\n", encoding="utf-8")
+    (package / "model.py").write_text(
+        "import pytorch_lightning as pl\n" "\n" "class LitModel(pl.LightningModule):\n" "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch_lightning"
+    assert "pytorch" in framework_names
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+
+
+def test_inspect_package_lightning_submodule_imported_by_entry_point_recommends_lightning(tmp_path):
+    package = tmp_path / "models"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "train.py").write_text(
+        "import torch\n"
+        "from torch.utils.data import DataLoader\n"
+        "from models import lightning_model\n"
+        "\n"
+        "def main():\n"
+        "    loader = DataLoader([])\n"
+        "    return lightning_model.LitModel(), loader\n",
+        encoding="utf-8",
+    )
+    (package / "lightning_model.py").write_text(
+        "import pytorch_lightning as pl\n" "\n" "class LitModel(pl.LightningModule):\n" "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch_lightning"
+    assert "pytorch" in framework_names
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+    lightning_evidence = data["frameworks"][0]["evidence"]
+    assert any(
+        item["file"] == "models/lightning_model.py" and item["kind"] == "lightning_class" for item in lightning_evidence
+    )
+
+
+def test_inspect_package_star_import_can_reach_lightning_model(tmp_path):
+    package = tmp_path / "models"
+    package.mkdir()
+    (tmp_path / "train.py").write_text(
+        "import torch\n" "from models import *\n" "\n" "def main():\n" "    return LitModel()\n",
+        encoding="utf-8",
+    )
+    (package / "__init__.py").write_text(
+        "import pytorch_lightning as pl\n" "\n" "class LitModel(pl.LightningModule):\n" "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch_lightning"
+    assert "pytorch" in framework_names
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+
+
+def test_inspect_relative_package_lightning_submodule_imported_by_entry_point_recommends_lightning(tmp_path):
+    package = tmp_path / "models"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "train.py").write_text(
+        "import torch\n"
+        "from torch.utils.data import DataLoader\n"
+        "from . import model\n"
+        "\n"
+        "def main():\n"
+        "    loader = DataLoader([])\n"
+        "    return model.LitModel(), loader\n",
+        encoding="utf-8",
+    )
+    (package / "model.py").write_text(
+        "import pytorch_lightning as pl\n" "\n" "class LitModel(pl.LightningModule):\n" "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch_lightning"
+    assert "pytorch" in framework_names
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+    lightning_evidence = data["frameworks"][0]["evidence"]
+    assert any(item["file"] == "models/model.py" and item["kind"] == "lightning_class" for item in lightning_evidence)
+
+
+def test_inspect_unqualified_lightning_symbol_without_from_import_stays_import_only(tmp_path):
+    script = tmp_path / "train.py"
+    script.write_text(
+        "import pytorch_lightning\n" "\n" "class LitModel(LightningModule):\n" "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert data["frameworks"][0]["name"] == "pytorch_lightning"
+    assert all(item["kind"] == "import" for item in data["frameworks"][0]["evidence"])
+
+
+def test_inspect_lightning_subscripted_base_recommends_lightning(tmp_path):
+    script = tmp_path / "model.py"
+    script.write_text(
+        "import pytorch_lightning as pl\n" "\n" "class LitModel(pl.LightningModule[int]):\n" "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    assert data["frameworks"][0]["name"] == "pytorch_lightning"
+    assert any(item["kind"] == "lightning_class" for item in data["frameworks"][0]["evidence"])
+
+
+def test_module_names_for_file_handles_package_and_invalid_paths():
+    assert _module_names_for_file("model.py") == {"model"}
+    assert _module_names_for_file("pkg/model.py") == {"pkg.model"}
+    assert _module_names_for_file("pkg/__init__.py") == {"pkg"}
+    assert _module_names_for_file("notes.txt") == set()
+    assert _module_names_for_file("../model.py") == set()
+
+
+def test_resolve_import_from_module_handles_absolute_and_relative_imports():
+    assert _resolve_import_from_module("train.py", "models", 0) == "models"
+    assert _resolve_import_from_module("pkg/train.py", "", 1) == "pkg"
+    assert _resolve_import_from_module("pkg/train.py", "model", 1) == "pkg.model"
+    assert _resolve_import_from_module("pkg/sub/train.py", "model", 2) == "pkg.model"
+
+
+def test_lightning_routing_helper_defensive_branches(tmp_path):
+    state = InspectState(root=tmp_path / "train.py", redact=True)
+    state.framework_evidence["pytorch_lightning"] = [
+        {"file": "helper.py", "line": 1, "kind": "lightning_class", "value": "pl.LightningModule"}
+    ]
+
+    assert not _should_promote_lightning_over_pytorch(state)
+    assert not _active_lightning_evidence_tied_to_entry_context(state, state.framework_evidence["pytorch_lightning"])
+    assert not _entry_point_imports_file(state, "README.md")
+    assert _evidence_score([{"kind": "unknown"}]) == 1
+
+
+def test_inspect_lightning_script_with_many_torch_imports_recommends_lightning(tmp_path):
+    # A normal Lightning script imports several torch symbols, so PyTorch import
+    # evidence outnumbers Lightning symbols. Lightning still wins.
+    script = tmp_path / "train.py"
+    script.write_text(
+        "import torch\n"
+        "from torch import nn\n"
+        "from torch.utils.data import DataLoader\n"
+        "import pytorch_lightning as pl\n"
+        "\n"
+        "class Net(pl.LightningModule):\n"
+        "    pass\n"
+        "\n"
+        "trainer = pl.Trainer(max_epochs=1)\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch_lightning"
+    assert "pytorch" in framework_names
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+
+
+def test_inspect_lightning_module_with_many_torch_imports_recommends_lightning(tmp_path):
+    script = tmp_path / "train.py"
+    script.write_text(
+        "import torch\n"
+        "from torch import nn\n"
+        "from torch.utils.data import DataLoader\n"
+        "import pytorch_lightning as pl\n"
+        "\n"
+        "class Net(pl.LightningModule):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(script)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch_lightning"
+    assert "pytorch" in framework_names
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+
+
+@pytest.mark.parametrize(
+    ("expected_framework", "training_imports"),
+    [
+        ("tensorflow", "import tensorflow\nimport keras\nfrom tensorflow.keras import layers\n"),
+        ("jax", "import jax\nimport flax\nimport optax\n"),
+    ],
+)
+def test_inspect_non_pytorch_workspace_with_incidental_lightning_import_is_not_lightning(
+    tmp_path, expected_framework, training_imports
+):
+    # The Lightning-over-PyTorch preference is a PyTorch-family rule only. A
+    # non-PyTorch workspace with an incidental pytorch_lightning import
+    # must not be routed to the Lightning conversion skill.
+    (tmp_path / "train.py").write_text(
+        training_imports,
+        encoding="utf-8",
+    )
+    (tmp_path / "optional_utils.py").write_text(
+        "import pytorch_lightning\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == expected_framework
+    assert data["skill_selection"]["detected_framework"] == expected_framework
+    assert "nvflare-convert-lightning" not in data["skill_selection"]["recommended_skills"]
+
+
+def test_inspect_lightning_with_other_frameworks_recommends_lightning(tmp_path):
+    # Lightning wins over PyTorch and is surfaced first for display even when a
+    # third, higher-import-count framework is present in the workspace.
+    (tmp_path / "train.py").write_text(
+        "import torch\n"
+        "import pytorch_lightning as pl\n"
+        "\n"
+        "class Net(pl.LightningModule):\n"
+        "    pass\n"
+        "\n"
+        "trainer = pl.Trainer(max_epochs=1)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tf_helper.py").write_text(
+        "import tensorflow\n" "import keras\n" "from tensorflow.keras import layers\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    framework_names = [framework["name"] for framework in data["frameworks"]]
+    assert framework_names[0] == "pytorch_lightning"
+    assert "tensorflow" in framework_names
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-convert-lightning"]
+
+
+def test_inspect_exported_job_priority_over_lightning_routing(tmp_path):
+    app = tmp_path / "app_server"
+    app.mkdir()
+    (app / "config_fed_server.json").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "client.py").write_text(
+        "import pytorch_lightning as pl\n" "\n" "class Net(pl.LightningModule):\n" "    pass\n",
+        encoding="utf-8",
+    )
+
+    data = inspect_path(tmp_path)
+
+    assert data["frameworks"][0]["name"] == "pytorch_lightning"
+    assert data["conversion_state"] == "exported_job"
+    assert data["target_type"] == "exported_submit_ready_flare_job"
+    assert data["skill_selection"]["recommended_skills"] == ["nvflare-job-lifecycle"]
 
 
 def test_inspect_directory_reports_inspected_target_path(tmp_path):

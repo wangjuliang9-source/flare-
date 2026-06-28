@@ -90,7 +90,7 @@ def test_validate_skill_dir_reports_missing_required_fields(tmp_path):
     (skill_dir / "SKILL.md").write_text(
         "---\n"
         "name: nvflare-missing-fields\n"
-        "description: Missing two required fields.\n"
+        "description: Missing required fields.\n"
         "---\n"
         "\n"
         "# Missing Fields\n",
@@ -125,6 +125,35 @@ def test_validate_skill_dir_reports_wrong_type_fields(tmp_path):
     assert _issue_codes(result) == {"skill-frontmatter-field-type"}
     assert "min_flare_version" in result.issues[0].message
     assert "float=2.8" in result.issues[0].message
+
+
+def test_validate_skill_dir_allows_missing_category_for_public_skill(tmp_path):
+    skill_dir = _write_skill(tmp_path, "nvflare-missing-category")
+
+    result = validate_skill_dir(skill_dir)
+
+    assert result.ok
+    assert result.issues == ()
+
+
+@pytest.mark.parametrize("status", ["draft", "internal"])
+def test_validate_skill_dir_allows_missing_category_for_non_public_skill(tmp_path, status):
+    skill_dir = _write_skill(tmp_path, f"nvflare-{status}-skill", category=None, status=status)
+
+    result = validate_skill_dir(skill_dir)
+
+    assert result.ok
+    assert result.issues == ()
+
+
+def test_validate_skill_dir_rejects_category_frontmatter(tmp_path):
+    skill_dir = _write_skill(tmp_path, "nvflare-category-skill", category="Test")
+
+    result = validate_skill_dir(skill_dir)
+
+    assert not result.ok
+    assert _issue_codes(result) == {"skill-frontmatter-field-unsupported"}
+    assert "category" in result.issues[0].message
 
 
 def test_validate_skill_dir_rejects_invalid_blast_radius(tmp_path):
@@ -242,15 +271,19 @@ def test_validate_skills_root_reports_missing_root(tmp_path):
     assert _issue_codes(results[0]) == {"skills-root-missing"}
 
 
-def _write_skill(tmp_path, skill_name, *, name=None, blast_radius="read_only"):
+def _write_skill(tmp_path, skill_name, *, name=None, blast_radius="read_only", category=None, status=None):
     skill_dir = tmp_path / skill_name
     skill_dir.mkdir()
+    category_line = f"category: {category}\n" if category is not None else ""
+    status_line = f"status: {status}\n" if status is not None else ""
     skill_dir.joinpath("SKILL.md").write_text(
         "---\n"
         f"name: {name or skill_name}\n"
         "description: Test skill fixture.\n"
         'min_flare_version: "2.8.0"\n'
         f"blast_radius: {blast_radius}\n"
+        f"{category_line}"
+        f"{status_line}"
         "---\n"
         "\n"
         "# Test Skill\n",

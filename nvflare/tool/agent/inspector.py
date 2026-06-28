@@ -46,13 +46,37 @@ SKIPPED_DIR_NAMES = {
 SENSITIVE_FILE_SUFFIXES = {".key", ".pem", ".p12", ".pfx"}
 SENSITIVE_FILE_NAMES = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"}
 SECRET_NAME_PATTERN = re.compile(r"(api[_-]?key|secret|token|password|passwd|credential|access[_-]?key)", re.I)
+LIGHTNING_FRAMEWORK = "pytorch_lightning"
+LIGHTNING_MODULES = {"pytorch_lightning", "lightning", "lightning.pytorch"}
+LIGHTNING_CLASS_SYMBOLS = {"LightningModule", "LightningDataModule"}
+LIGHTNING_TRAINER_SYMBOLS = {"Trainer"}
+LIGHTNING_SYMBOLS = LIGHTNING_CLASS_SYMBOLS | LIGHTNING_TRAINER_SYMBOLS
+LIGHTNING_PATCH_PARENT_MODULE = "nvflare.client"
+LIGHTNING_PATCH_SUBMODULE = "lightning"
+LIGHTNING_PATCH_MODULE = f"{LIGHTNING_PATCH_PARENT_MODULE}.{LIGHTNING_PATCH_SUBMODULE}"
+PYTORCH_MODULE_SYMBOLS = {"Module"}
+PYTORCH_TRAINING_SYMBOLS = {
+    "Adagrad",
+    "Adam",
+    "AdamW",
+    "BCELoss",
+    "BCEWithLogitsLoss",
+    "CrossEntropyLoss",
+    "DataLoader",
+    "DistributedSampler",
+    "MSELoss",
+    "NLLLoss",
+    "RMSprop",
+    "SGD",
+    "TensorDataset",
+}
 
 FRAMEWORK_IMPORTS = {
     "torch": "pytorch",
     "torchvision": "pytorch",
     "torchaudio": "pytorch",
-    "pytorch_lightning": "pytorch_lightning",
-    "lightning": "pytorch_lightning",
+    "pytorch_lightning": LIGHTNING_FRAMEWORK,
+    "lightning": LIGHTNING_FRAMEWORK,
     "tensorflow": "tensorflow",
     "keras": "tensorflow",
     "xgboost": "xgboost",
@@ -64,10 +88,17 @@ FRAMEWORK_IMPORTS = {
 }
 FRAMEWORK_SKILLS = {
     "pytorch": "nvflare-convert-pytorch",
+    "pytorch_lightning": "nvflare-convert-lightning",
+}
+FRAMEWORK_EVIDENCE_WEIGHTS = {
+    "import": 1,
+    "pytorch_call": 2,
+    "pytorch_class": 3,
+    "lightning_class": 3,
+    "lightning_trainer": 3,
 }
 # Future candidate mappings. Keep these inactive until the matching skill
 # directories are implemented, packaged, and covered by admission tests.
-# "pytorch_lightning": "nvflare-convert-lightning",
 # "tensorflow": "nvflare-convert-tensorflow",
 # "xgboost": "nvflare-convert-xgboost",
 # "sklearn": "nvflare-convert-sklearn",
@@ -89,6 +120,8 @@ class InspectState:
     framework_evidence: dict[str, list[dict]] = field(default_factory=dict)
     flare_imports: list[dict] = field(default_factory=list)
     flare_calls: set[str] = field(default_factory=set)
+    lightning_patch_calls: set[str] = field(default_factory=set)
+    file_imports: dict[str, set[str]] = field(default_factory=dict)
     entry_points: list[dict] = field(default_factory=list)
     job_py: Optional[str] = None
     sim_env_used: bool = False
@@ -121,7 +154,8 @@ def inspect_path(
         _inspect_dir(target, state, max_files=max_files, max_file_bytes=max_file_bytes)
 
     frameworks = _rank_frameworks(state)
-    detected_framework = frameworks[0]["name"] if frameworks else None
+    detected_framework = _detect_primary_framework(state, frameworks)
+    frameworks = _order_frameworks_for_display(frameworks, detected_framework)
     conversion_state = _conversion_state(state, detected_framework)
     target_type = _target_type(target, state, detected_framework, conversion_state)
 
@@ -303,19 +337,53 @@ class _PythonInspector(ast.NodeVisitor):
         self.path = path
         self.rel_path = rel_path
         self.state = state
+        self.lightning_aliases: set[str] = set()
+        self.lightning_symbols: dict[str, str] = {}
+        self.lightning_patch_symbols: set[str] = set()
+        self.lightning_patch_modules: set[str] = set()
+        self.torch_aliases: set[str] = set()
+        self.torch_nn_aliases: set[str] = set()
+        self.torch_optim_aliases: set[str] = set()
+        self.torch_data_aliases: set[str] = set()
+        self.pytorch_module_symbols: set[str] = set()
+        self.pytorch_training_symbols: set[str] = set()
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
             self._record_import(alias.name, node.lineno)
+            self._record_lightning_import_alias(alias)
+            self._record_lightning_patch_module_alias(alias)
+            self._record_pytorch_import_alias(alias)
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         module = node.module or ""
-        self._record_import(module, node.lineno)
+        self._record_import(_resolve_import_from_module(self.rel_path, module, node.level), node.lineno)
+        self._record_import_from_modules(module, node.level, node.names)
+        self._record_lightning_from_imports(module, node.names)
+        self._record_lightning_patch_imports(module, node.names)
+        self._record_pytorch_from_imports(module, node.names)
         for alias in node.names:
             if alias.name in {"FedJob", "FLModel", "SimEnv"}:
                 self.state.flare_imports.append(
                     _evidence(self.rel_path, node.lineno, "from_import", f"{module}.{alias.name}")
+                )
+        self.generic_visit(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        for base in node.bases:
+            base_name = _symbol_name(base)
+            if base_name and self._is_pytorch_class_base(base_name):
+                _append_capped(
+                    self.state.framework_evidence,
+                    "pytorch",
+                    _evidence(self.rel_path, node.lineno, "pytorch_class", base_name),
+                )
+            if base_name and self._is_lightning_class_base(base_name):
+                _append_capped(
+                    self.state.framework_evidence,
+                    LIGHTNING_FRAMEWORK,
+                    _evidence(self.rel_path, node.lineno, "lightning_class", base_name),
                 )
         self.generic_visit(node)
 
@@ -341,6 +409,7 @@ class _PythonInspector(ast.NodeVisitor):
     def _record_import(self, module: str, lineno: int) -> None:
         if not module:
             return
+        self.state.file_imports.setdefault(self.rel_path, set()).add(module)
         framework = _framework_for_import(module)
         if framework:
             _append_capped(
@@ -357,9 +426,32 @@ class _PythonInspector(ast.NodeVisitor):
         if module == "accelerate" or module.startswith("accelerate."):
             self.state.distributed_patterns.append(_evidence(self.rel_path, lineno, "accelerate_import", module))
 
+    def _record_import_from_modules(self, module: str, level: int, aliases: list[ast.alias]) -> None:
+        resolved_module = _resolve_import_from_module(self.rel_path, module, level)
+        imports = self.state.file_imports.setdefault(self.rel_path, set())
+        if resolved_module:
+            imports.add(resolved_module)
+        for alias in aliases:
+            if alias.name == "*":
+                continue
+            imports.add(f"{resolved_module}.{alias.name}" if resolved_module else alias.name)
+
+    def _record_lightning_import_alias(self, alias: ast.alias) -> None:
+        if alias.name in LIGHTNING_MODULES:
+            self.lightning_aliases.add(alias.asname or alias.name.split(".")[0])
+
+    def _record_lightning_patch_module_alias(self, alias: ast.alias) -> None:
+        if alias.name == LIGHTNING_PATCH_MODULE:
+            # ``import nvflare.client.lightning as flare`` -> ``flare.patch`` is
+            # the canonical conversion call; a plain import keeps the full path.
+            self.lightning_patch_modules.add(alias.asname or alias.name)
+
     def _record_call(self, call_name: str, lineno: int) -> None:
         if call_name.startswith("flare.") or call_name.startswith("nvflare."):
             self.state.flare_calls.add(call_name)
+        if call_name in self.lightning_patch_symbols or self._is_lightning_patch_call(call_name):
+            self.state.flare_calls.add(call_name)
+            self.state.lightning_patch_calls.add(call_name)
         if call_name in {"FedJob", "FLModel", "SimEnv"}:
             self.state.flare_calls.add(call_name)
         if call_name == "SimEnv" or call_name.endswith(".SimEnv"):
@@ -374,6 +466,130 @@ class _PythonInspector(ast.NodeVisitor):
             self.state.distributed_patterns.append(_evidence(self.rel_path, lineno, "distributed_call", call_name))
         if call_name.endswith("FSDP") or call_name.endswith("Accelerator"):
             self.state.distributed_patterns.append(_evidence(self.rel_path, lineno, "distributed_call", call_name))
+        if self._is_pytorch_activity_call(call_name):
+            _append_capped(
+                self.state.framework_evidence,
+                "pytorch",
+                _evidence(self.rel_path, lineno, "pytorch_call", call_name),
+            )
+        if self._is_lightning_trainer_call(call_name):
+            _append_capped(
+                self.state.framework_evidence,
+                LIGHTNING_FRAMEWORK,
+                _evidence(self.rel_path, lineno, "lightning_trainer", call_name),
+            )
+
+    def _record_lightning_from_imports(self, module: str, aliases: list[ast.alias]) -> None:
+        if module not in LIGHTNING_MODULES and not any(module.startswith(f"{prefix}.") for prefix in LIGHTNING_MODULES):
+            return
+        for alias in aliases:
+            if alias.name in LIGHTNING_SYMBOLS:
+                self.lightning_symbols[alias.asname or alias.name] = alias.name
+
+    def _record_lightning_patch_imports(self, module: str, aliases: list[ast.alias]) -> None:
+        if module == LIGHTNING_PATCH_MODULE:
+            for alias in aliases:
+                if alias.name == "patch":
+                    self.lightning_patch_symbols.add(alias.asname or alias.name)
+            return
+        # ``from nvflare.client import lightning as flare`` -> ``flare.patch`` is
+        # the module-alias form of the canonical conversion call.
+        if module == LIGHTNING_PATCH_PARENT_MODULE:
+            for alias in aliases:
+                if alias.name == LIGHTNING_PATCH_SUBMODULE:
+                    self.lightning_patch_modules.add(alias.asname or alias.name)
+
+    def _record_pytorch_import_alias(self, alias: ast.alias) -> None:
+        name = alias.name
+        alias_name = alias.asname or name
+        if name == "torch":
+            self.torch_aliases.add(alias_name)
+        elif name == "torch.nn":
+            self.torch_nn_aliases.add(alias_name)
+        elif name == "torch.optim":
+            self.torch_optim_aliases.add(alias_name)
+        elif name == "torch.utils.data":
+            self.torch_data_aliases.add(alias_name)
+
+    def _record_pytorch_from_imports(self, module: str, aliases: list[ast.alias]) -> None:
+        if module == "torch":
+            for alias in aliases:
+                alias_name = alias.asname or alias.name
+                if alias.name == "nn":
+                    self.torch_nn_aliases.add(alias_name)
+                elif alias.name == "optim":
+                    self.torch_optim_aliases.add(alias_name)
+        elif module == "torch.nn":
+            for alias in aliases:
+                alias_name = alias.asname or alias.name
+                if alias.name in PYTORCH_MODULE_SYMBOLS:
+                    self.pytorch_module_symbols.add(alias_name)
+                elif alias.name in PYTORCH_TRAINING_SYMBOLS:
+                    self.pytorch_training_symbols.add(alias_name)
+        elif module == "torch.optim":
+            for alias in aliases:
+                if alias.name in PYTORCH_TRAINING_SYMBOLS:
+                    self.pytorch_training_symbols.add(alias.asname or alias.name)
+        elif module == "torch.utils.data":
+            for alias in aliases:
+                if alias.name in PYTORCH_TRAINING_SYMBOLS:
+                    self.pytorch_training_symbols.add(alias.asname or alias.name)
+
+    def _is_pytorch_class_base(self, base_name: str) -> bool:
+        if base_name in self.pytorch_module_symbols:
+            return True
+        if "." not in base_name:
+            return False
+        prefix, _, symbol = base_name.rpartition(".")
+        if symbol not in PYTORCH_MODULE_SYMBOLS:
+            return False
+        if prefix in self.torch_nn_aliases:
+            return True
+        for alias in self.torch_aliases:
+            if prefix == f"{alias}.nn":
+                return True
+        return False
+
+    def _is_pytorch_activity_call(self, call_name: str) -> bool:
+        if call_name in self.pytorch_training_symbols:
+            return True
+        if "." not in call_name:
+            return False
+        prefix, _, symbol = call_name.rpartition(".")
+        if symbol not in PYTORCH_TRAINING_SYMBOLS:
+            return False
+        if prefix in self.torch_nn_aliases or prefix in self.torch_optim_aliases or prefix in self.torch_data_aliases:
+            return True
+        for alias in self.torch_aliases:
+            if prefix in {f"{alias}.nn", f"{alias}.optim", f"{alias}.utils.data"}:
+                return True
+        return False
+
+    def _is_lightning_class_base(self, base_name: str) -> bool:
+        if self.lightning_symbols.get(base_name) in LIGHTNING_CLASS_SYMBOLS:
+            return True
+        if "." not in base_name:
+            return False
+        prefix, _, symbol = base_name.rpartition(".")
+        return symbol in LIGHTNING_CLASS_SYMBOLS and (
+            prefix in self.lightning_aliases or prefix in LIGHTNING_MODULES or prefix.startswith("lightning.pytorch")
+        )
+
+    def _is_lightning_patch_call(self, call_name: str) -> bool:
+        prefix, _, symbol = call_name.rpartition(".")
+        if symbol != "patch":
+            return False
+        return prefix in self.lightning_patch_modules or prefix == LIGHTNING_PATCH_MODULE
+
+    def _is_lightning_trainer_call(self, call_name: str) -> bool:
+        if self.lightning_symbols.get(call_name) in LIGHTNING_TRAINER_SYMBOLS:
+            return True
+        if "." not in call_name:
+            return False
+        prefix, _, symbol = call_name.rpartition(".")
+        return symbol in LIGHTNING_TRAINER_SYMBOLS and (
+            prefix in self.lightning_aliases or prefix in LIGHTNING_MODULES or prefix.startswith("lightning.pytorch")
+        )
 
     def _inspect_secret_assignment(self, targets: list[ast.AST], value: ast.AST, lineno: Optional[int]) -> None:
         if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
@@ -439,11 +655,217 @@ def _rank_frameworks(state: InspectState) -> list[dict]:
     return sorted(ranked, key=lambda item: (-item["confidence"], item["name"]))
 
 
+def _detect_primary_framework(state: InspectState, ranked: list[dict]) -> Optional[str]:
+    if not ranked:
+        return None
+    primary = ranked[0]["name"]
+    pytorch_family_primary = _resolve_pytorch_lightning_primary(state)
+    if pytorch_family_primary and primary in {"pytorch", LIGHTNING_FRAMEWORK}:
+        return pytorch_family_primary
+    return primary
+
+
+def _resolve_pytorch_lightning_primary(state: InspectState) -> Optional[str]:
+    # Resolve the PyTorch-family conflict whenever both buckets exist: PyTorch
+    # Lightning is a PyTorch superset, but incidental Lightning imports elsewhere
+    # in a plain PyTorch workspace should not hide the PyTorch entry point from
+    # routing. Do not override a stronger framework from another family
+    # (TensorFlow, JAX, etc.) -- those get their own family-conflict handling
+    # when their conversion skills land.
+    if "pytorch" not in state.framework_evidence or LIGHTNING_FRAMEWORK not in state.framework_evidence:
+        return None
+    return LIGHTNING_FRAMEWORK if _should_promote_lightning_over_pytorch(state) else "pytorch"
+
+
+def _should_promote_lightning_over_pytorch(state: InspectState) -> bool:
+    lightning_evidence = state.framework_evidence.get(LIGHTNING_FRAMEWORK, [])
+    pytorch_evidence = state.framework_evidence.get("pytorch", [])
+    if not lightning_evidence or not pytorch_evidence:
+        return False
+    active_lightning_evidence = _active_lightning_evidence(lightning_evidence)
+    if _active_lightning_evidence_tied_to_entry_context(state, active_lightning_evidence):
+        return True
+    # Split-file Lightning projects can still have PyTorch evidence in the
+    # entry point; do not treat that as an absolute veto when active Lightning
+    # evidence is stronger.
+    active_lightning_score = _evidence_score(active_lightning_evidence)
+    if active_lightning_score == 0:
+        return False
+    return active_lightning_score > _evidence_score(pytorch_evidence)
+
+
+def _active_lightning_evidence(evidence: list[dict]) -> list[dict]:
+    return [item for item in evidence if _is_active_lightning_evidence(item)]
+
+
+def _active_lightning_evidence_tied_to_entry_context(state: InspectState, evidence: list[dict]) -> bool:
+    if _framework_evidence_tied_to_inspected_file_or_entry_point(state, evidence):
+        return True
+    if state.root.is_file():
+        return False
+    return any(_entry_point_imports_file(state, item["file"]) for item in evidence)
+
+
+def _framework_evidence_tied_to_inspected_file_or_entry_point(state: InspectState, evidence: list[dict]) -> bool:
+    if state.root.is_file():
+        inspected_file = _display_path(state.root, state.root, state.redact)
+        return any(item["file"] == inspected_file for item in evidence)
+    entry_point_paths = {entry["path"] for entry in state.entry_points}
+    return any(item["file"] in entry_point_paths for item in evidence)
+
+
+def _is_active_lightning_evidence(evidence: dict) -> bool:
+    return evidence.get("kind") in {"lightning_class", "lightning_trainer"}
+
+
+def _entry_point_imports_file(state: InspectState, evidence_file: str) -> bool:
+    evidence_modules = _module_names_for_file(evidence_file)
+    if not evidence_modules:
+        return False
+    local_files_by_module = _local_files_by_module(state)
+    for entry_point in state.entry_points:
+        if _imports_reach_modules(
+            state,
+            entry_point["path"],
+            state.file_imports.get(entry_point["path"], set()),
+            evidence_modules,
+            local_files_by_module,
+        ):
+            return True
+    return False
+
+
+def _imports_reach_modules(
+    state: InspectState,
+    importing_file: str,
+    imports: set[str],
+    target_modules: set[str],
+    local_files_by_module: dict[str, set[str]],
+) -> bool:
+    pending_imports = [(importing_file, import_name) for import_name in imports]
+    seen_imports = set()
+    seen_files = set()
+    while pending_imports:
+        source_file, import_name = pending_imports.pop()
+        import_key = (source_file, import_name)
+        if import_key in seen_imports:
+            continue
+        seen_imports.add(import_key)
+        if target_modules.intersection(_module_candidates_for_import(import_name, source_file)):
+            return True
+        for imported_file in _local_files_for_import(import_name, source_file, local_files_by_module):
+            if imported_file in seen_files:
+                continue
+            seen_files.add(imported_file)
+            if target_modules.intersection(_module_names_for_file(imported_file)):
+                return True
+            pending_imports.extend(
+                (imported_file, nested_import) for nested_import in state.file_imports.get(imported_file, set())
+            )
+    return False
+
+
+def _local_files_by_module(state: InspectState) -> dict[str, set[str]]:
+    files_by_module: dict[str, set[str]] = {}
+    for file_path in state.file_imports:
+        for module_name in _module_names_for_file(file_path):
+            files_by_module.setdefault(module_name, set()).add(file_path)
+    return files_by_module
+
+
+def _local_files_for_import(
+    import_name: str, importing_file: str, local_files_by_module: dict[str, set[str]]
+) -> set[str]:
+    files = set()
+    for module_name in _module_candidates_for_import(import_name, importing_file):
+        files.update(local_files_by_module.get(module_name, set()))
+    return files
+
+
+def _module_candidates_for_import(import_name: str, importing_file: str) -> set[str]:
+    candidates = set(_module_name_prefixes(import_name))
+    context_prefix = _import_context_prefix(importing_file)
+    if context_prefix:
+        candidates.update(f"{context_prefix}.{module_name}" for module_name in list(candidates))
+    return candidates
+
+
+def _module_name_prefixes(module_name: str) -> set[str]:
+    parts = [part for part in module_name.split(".") if part]
+    return {".".join(parts[:index]) for index in range(1, len(parts) + 1)}
+
+
+def _module_names_for_file(file_path: str) -> set[str]:
+    if not file_path.endswith(".py"):
+        return set()
+    path = Path(file_path)
+    parts = path.parent.parts if path.name == "__init__.py" else path.with_suffix("").parts
+    if not parts or any(part in {"", ".", ".."} for part in parts):
+        return set()
+    return {".".join(parts)}
+
+
+def _import_context_prefix(file_path: str) -> str:
+    if not file_path.endswith(".py"):
+        return ""
+    path = Path(file_path)
+    parts = path.parent.parts
+    if any(part in {"", ".", ".."} for part in parts):
+        return ""
+    return ".".join(parts)
+
+
+def _resolve_import_from_module(importing_file: str, module: str, level: int) -> str:
+    if level <= 0:
+        return module
+    path = Path(importing_file)
+    package_parts = path.parent.parts if path.name != "__init__.py" else path.parent.parts
+    keep = max(0, len(package_parts) - level + 1)
+    parts = list(package_parts[:keep])
+    if module:
+        parts.extend(module.split("."))
+    return ".".join(part for part in parts if part)
+
+
+def _evidence_score(evidence: list[dict]) -> int:
+    return sum(FRAMEWORK_EVIDENCE_WEIGHTS.get(item["kind"], 1) for item in evidence)
+
+
+def _order_frameworks_for_display(ranked: list[dict], detected_framework: Optional[str]) -> list[dict]:
+    if detected_framework == "pytorch":
+        return _order_pytorch_before_lightning_if_needed(ranked)
+
+    # Keep the confidence-ranked order but surface the detected primary framework
+    # first so callers reading frameworks[0] stay aligned with the routing
+    # decision. sorted() is stable, so non-primary frameworks keep their order.
+    return sorted(ranked, key=lambda item: item["name"] != detected_framework)
+
+
+def _order_pytorch_before_lightning_if_needed(ranked: list[dict]) -> list[dict]:
+    names = [item["name"] for item in ranked]
+    try:
+        pytorch_index = names.index("pytorch")
+        lightning_index = names.index(LIGHTNING_FRAMEWORK)
+    except ValueError:
+        return ranked
+
+    if pytorch_index < lightning_index:
+        return ranked
+
+    ordered = list(ranked)
+    pytorch = ordered.pop(pytorch_index)
+    lightning_index = next(index for index, item in enumerate(ordered) if item["name"] == LIGHTNING_FRAMEWORK)
+    ordered.insert(lightning_index, pytorch)
+    return ordered
+
+
 def _conversion_state(state: InspectState, detected_framework: Optional[str]) -> str:
     if state.exported_job_markers:
         return "exported_job"
     if state.job_py or state.sim_env_used:
         return "flare_job"
+    if _has_lightning_client_api_completion(state):
+        return "client_api_converted"
     if {"flare.receive", "flare.send"} <= state.flare_calls or "FLModel" in state.flare_calls:
         return "client_api_converted"
     if state.flare_imports or state.flare_calls:
@@ -451,6 +873,14 @@ def _conversion_state(state: InspectState, detected_framework: Optional[str]) ->
     if detected_framework:
         return "not_converted"
     return "unknown"
+
+
+def _has_lightning_client_api_completion(state: InspectState) -> bool:
+    # An nvflare.client.lightning ``patch(trainer)`` call is the definitive
+    # Lightning conversion signal even without explicit ``flare.send`` because
+    # the patched trainer performs the result exchange. Do not require static
+    # Trainer-constructor evidence here: wrappers and factories can hide it.
+    return bool(state.lightning_patch_calls and state.flare_imports)
 
 
 def _target_type(path: Path, state: InspectState, detected_framework: Optional[str], conversion_state: str) -> str:
@@ -464,9 +894,19 @@ def _target_type(path: Path, state: InspectState, detected_framework: Optional[s
         return "flare_job_source"
     if detected_framework and conversion_state in {"partial_client_api", "client_api_converted"}:
         return "mixed_workspace"
+    if _is_mixed_pytorch_lightning_workspace(state, detected_framework):
+        return "mixed_workspace"
     if detected_framework:
         return "training_repository"
     return "unknown_target"
+
+
+def _is_mixed_pytorch_lightning_workspace(state: InspectState, detected_framework: Optional[str]) -> bool:
+    return (
+        detected_framework == "pytorch"
+        and "pytorch" in state.framework_evidence
+        and LIGHTNING_FRAMEWORK in state.framework_evidence
+    )
 
 
 def _add_entry_point(path: Path, rel_path: str, tree: ast.Module, state: InspectState) -> None:
@@ -522,7 +962,9 @@ def _recommended_next_commands(
     elif state.job_py and state.export_support:
         commands.append("python job.py --export --export-dir <job-dir>")
     elif detected_framework and conversion_state == "not_converted":
-        commands.append("Use the matching nvflare-convert-* skill before editing.")
+        skill = FRAMEWORK_SKILLS.get(detected_framework)
+        if skill:
+            commands.append(f"Use the {skill} skill before editing.")
     return commands
 
 
@@ -614,6 +1056,12 @@ def _call_name(node: ast.AST) -> Optional[str]:
         prefix = _call_name(node.value)
         return f"{prefix}.{node.attr}" if prefix else node.attr
     return None
+
+
+def _symbol_name(node: ast.AST) -> Optional[str]:
+    if isinstance(node, ast.Subscript):
+        return _call_name(node.value)
+    return _call_name(node)
 
 
 def _target_name(node: ast.AST) -> Optional[str]:
